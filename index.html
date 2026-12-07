@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GLD Small BLE Tool</title>
+<meta name="description" content="Unofficial Web Bluetooth tool for GLD Small refrigerant gas detectors: live reading, fault diagnosis, settings, calibration and output tests.">
+<meta name="theme-color" content="#12181b">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+/* VOICE  calm field instrument, plain words, no decoration
+   IDEA   the detector's own front panel: three status lamps and one big number
+   PICTURE live reading with threshold scale and lamp trio, first thing on screen
+   COLOUR graphite ground, the detector's lamp colours (green / amber / red) as the only hues
+   TYPE   system UI stack (works offline in a plant room), tabular figures for readings
+   LAYOUT one column on phones, reading + diagnosis side by side from 900px */
+:root{color-scheme:light dark;
+--bg:light-dark(#f3f5f4,#12181b);--panel:light-dark(#ffffff,#1b2327);--line:light-dark(#d9dfdd,#2c373c);
+--ink:light-dark(#152024,#e7eeec);--mute:light-dark(#5b6a6f,#93a3a8);
+--green:#2fb36b;--amber:#f2a81d;--red:#e5483b;--blue:light-dark(#1f6fb2,#6cb2ee);
+--okbg:light-dark(#e3f5ea,#153325);--warnbg:light-dark(#fdf1d8,#3a2d10);--badbg:light-dark(#fbe3e0,#3d1815)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+h1,h2,h3{line-height:1.15;margin:0;text-wrap:balance}
+button,select,input{font:inherit;font-size:16px;color:inherit}
+button{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);cursor:pointer}
+button.pri{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
+button.danger{border-color:var(--red);color:var(--red)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+input,select{min-height:44px;padding:0 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);width:100%}
+.wrap{max-width:1240px;margin:0 auto;padding:0 max(4vw,14px)}
+.muted{color:var(--mute)}.small{font-size:13px}
+.num{font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+header{background:#12181b;color:#e7eeec;border-bottom:1px solid #2c373c}
+header .wrap{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding-block:14px}
+.brand{display:flex;gap:12px;align-items:center}
+.lamps-mini{display:grid;gap:4px}.lamps-mini i{width:9px;height:9px;border-radius:50%;display:block}
+.brand h1{font-size:19px}.brand p{margin:0;font-size:13px;color:#93a3a8}
+.conn{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.conn button{background:#1b2327;border-color:#2c373c;color:#e7eeec}
+.conn button.pri{background:#2a7fc9;border-color:#2a7fc9}
+.chip{font-size:13px;padding:4px 10px;border-radius:99px;background:#1b2327;border:1px solid #2c373c;white-space:nowrap}
+.chip.on{border-color:var(--green);color:#8fe0b2}.chip.busy{border-color:var(--amber);color:#f6cf7f}
+.banner{margin-top:14px;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--panel)}
+.banner.warn{background:var(--warnbg);border-color:var(--amber)}
+</style>
+<header>
+  <div class="wrap">
+    <div class="brand">
+      <div class="lamps-mini" aria-hidden="true"><i style="background:var(--red)"></i><i style="background:var(--amber)"></i><i style="background:var(--green)"></i></div>
+      <div><h1>GLD Small BLE Tool</h1><p>Unofficial replacement for the RILEVA TE app</p></div>
+    </div>
+    <div class="conn">
+      <span id="chip" class="chip">Not connected</span>
+      <button id="btnConnect" class="pri">Connect detector</button>
+      <button id="btnDemo">Demo</button>
+      <button id="btnDisconnect" hidden>Disconnect</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+<div id="noBt" class="banner warn" hidden>
+  <strong>This browser has no Web Bluetooth.</strong> Use Chrome or Edge on Android, Windows, macOS or ChromeOS, opened over HTTPS (or localhost). On iPhone, use the Bluefy browser. You can still try the Demo.
+</div>
+
+<section id="intro" class="banner">
+  <h2 style="font-size:18px;margin-bottom:6px">Before you connect</h2>
+  <ol style="margin:0;padding-left:20px">
+    <li>Hold the magnet in the detector's slot for 5 seconds. The green LED flashes rapidly when Bluetooth mode is on.</li>
+    <li>Tap <b>Connect detector</b> and pick the GLD from the list. Check the serial number on its label.</li>
+    <li>While Bluetooth mode is on, the detector's own alarms are suppressed. It turns off after 20 minutes of inactivity, or hold the magnet again.</li>
+  </ol>
+</section>
+
+<style>
+.dash{display:grid;gap:16px;margin-top:16px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:900px){.dash{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px}
+.live{display:grid;gap:14px}
+.livetop{display:flex;gap:18px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+.reading{font-size:clamp(56px,13vw,96px);font-weight:700;line-height:.95;letter-spacing:-.02em}
+.reading small{font-size:20px;font-weight:600;color:var(--mute);margin-left:6px;letter-spacing:0}
+.state{display:inline-block;margin-top:8px;font-weight:700;padding:4px 12px;border-radius:99px;background:var(--okbg);color:var(--green)}
+.state.warn{background:var(--warnbg);color:var(--amber)}.state.bad{background:var(--badbg);color:var(--red)}.state.idle{background:var(--bg);color:var(--mute)}
+.lamps{display:grid;gap:10px;padding:12px 14px;border-radius:14px;background:#0d1214;border:1px solid #2c373c}
+.lamp{display:flex;align-items:center;gap:10px;color:#93a3a8;font-size:13px}
+.lamp i{width:18px;height:18px;border-radius:50%;background:#26302f;box-shadow:inset 0 -2px 3px rgba(0,0,0,.5)}
+.lamp.on.r i{background:var(--red);box-shadow:0 0 12px var(--red)}.lamp.on.y i{background:var(--amber);box-shadow:0 0 12px var(--amber)}
+.lamp.on.g i{background:var(--green);box-shadow:0 0 12px var(--green)}.lamp.on{color:#e7eeec}
+.scale{position:relative;height:34px;margin-top:4px}
+.scale .track{position:absolute;inset:10px 0 10px 0;border-radius:8px;background:linear-gradient(90deg,var(--okbg) 0 var(--w,15%),var(--warnbg) var(--w,15%) var(--a,50%),var(--badbg) var(--a,50%) 100%);border:1px solid var(--line)}
+.scale .fill{position:absolute;left:0;top:10px;bottom:10px;border-radius:8px 0 0 8px;background:var(--ink);opacity:.8;width:0;transition:width .4s}
+.scale .mark{position:absolute;top:2px;bottom:2px;width:2px;background:var(--ink)}
+.scalelbl{display:flex;justify-content:space-between;font-size:13px;color:var(--mute)}
+.spark{position:relative;height:90px}.spark canvas{position:absolute;inset:0;width:100%;height:100%}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.fact{border:1px solid var(--line);border-radius:12px;padding:8px 12px}
+.fact b{display:block;font-size:20px}.fact span{font-size:13px;color:var(--mute)}
+.diag h2{font-size:20px;margin-bottom:10px}
+.diag ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.diag li{padding:10px 12px;border-radius:12px;border-left:4px solid var(--green);background:var(--okbg)}
+.diag li.warn{border-color:var(--amber);background:var(--warnbg)}.diag li.bad{border-color:var(--red);background:var(--badbg)}
+.diag li.info{border-color:var(--blue);background:var(--bg)}
+.diag li b{display:block}.diag li span{font-size:14px}
+</style>
+<section id="demoBar" class="banner" hidden>
+  <b>Demo detector</b> (simulated, no Bluetooth). Scenario:
+  <select id="demoScn" style="width:auto;display:inline-block">
+    <option value="fault">Sensor fault (like your unit)</option><option value="normal">Normal</option>
+    <option value="drift">Drifted zero, service due</option><option value="leak">Rising leak</option>
+  </select>
+</section>
+
+<section id="dash" class="dash" hidden>
+  <div class="card live">
+    <div class="livetop">
+      <div>
+        <div class="muted small" id="devName">—</div>
+        <div class="reading num"><span id="conc">—</span><small id="unit">ppm</small></div>
+        <span id="state" class="state idle">Waiting</span>
+      </div>
+      <div class="lamps" aria-label="Detector LEDs">
+        <div class="lamp r" id="lampR"><i></i>Red · alarm / fault</div>
+        <div class="lamp y" id="lampY"><i></i>Yellow · warning / fault</div>
+        <div class="lamp g" id="lampG"><i></i>Green · power / normal</div>
+      </div>
+    </div>
+    <div>
+      <div class="scale" id="scale"><div class="track"></div><div class="fill" id="fill"></div><div class="mark" id="mkW"></div><div class="mark" id="mkA"></div></div>
+      <div class="scalelbl num"><span>0</span><span id="lblW">warning —</span><span id="lblA">alarm —</span><span id="lblR">—</span></div>
+    </div>
+    <div class="spark"><canvas id="spark"></canvas></div>
+    <div class="facts num">
+      <div class="fact"><span>Analog output</span><b id="ao">—</b></div>
+      <div class="fact"><span>Status reg 102</span><b id="st102">—</b></div>
+      <div class="fact"><span>Sensor days online</span><b id="daysOn">—</b></div>
+      <div class="fact"><span>Days since service</span><b id="daysSvc">—</b></div>
+    </div>
+  </div>
+  <div class="card diag">
+    <h2>Diagnosis</h2>
+    <ul id="diag"><li class="info"><b>Reading the detector…</b></li></ul>
+    <p class="small muted" style="margin-bottom:0">Based on the detector's own status registers and LED flags, interpreted with the GLD Small manual (+0300047IE).</p>
+  </div>
+</section>
+
+<style>
+.tabs{display:flex;gap:6px;overflow-x:auto;margin-top:22px;border-bottom:1px solid var(--line)}
+.tabs button{flex:none;padding:0 12px;border:0;border-bottom:3px solid transparent;border-radius:0;background:none;white-space:nowrap;color:var(--mute)}
+.tabs button[aria-selected=true]{color:var(--ink);border-color:var(--blue);font-weight:600}
+.pane{padding:18px 0 40px}
+.rows{display:grid;gap:0;border:1px solid var(--line);border-radius:14px;background:var(--panel);overflow:hidden}
+.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:10px;padding:10px 14px;border-top:1px solid var(--line);align-items:center}
+.row:first-child{border-top:0}
+.row dt{color:var(--mute);font-size:14px}.row dd{margin:0;overflow-wrap:anywhere}
+.set{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) auto;gap:10px;padding:12px 14px;border-top:1px solid var(--line);align-items:center}
+.set:first-child{border-top:0}
+.set label{font-size:15px}.set label small{display:block;color:var(--mute);font-size:13px}
+@media(max-width:600px){.row{grid-template-columns:1fr;gap:2px}.set{grid-template-columns:1fr auto}.set label{grid-column:1/-1}}
+.steps{display:grid;gap:14px}
+.step{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}
+.step h3{font-size:18px;margin-bottom:6px}
+.step p{margin:6px 0}
+.inline{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.inline input,.inline select{width:auto;flex:1 1 140px}
+.toggle{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 14px;border-top:1px solid var(--line)}
+.toggle:first-child{border-top:0}
+.toggle .inline{flex-wrap:nowrap}.toggle input{flex:0 0 90px}
+.log{background:#0d1214;color:#cfe1dc;border-radius:14px;padding:12px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;max-height:420px;overflow:auto;white-space:pre-wrap}
+.log .tx{color:#7fc4ff}.log .rx{color:#8fe0b2}.log .warn{color:#f6cf7f}.log .err{color:#ff8a80}
+.note{font-size:14px;padding:10px 12px;border-radius:10px;background:var(--warnbg);border-left:4px solid var(--amber);margin:10px 0}
+.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#12181b;color:#e7eeec;padding:10px 16px;border-radius:12px;border:1px solid #2c373c;max-width:92vw;z-index:9;box-shadow:0 6px 24px rgba(0,0,0,.3)}
+.toast.err{border-color:var(--red)}
+</style>
+<section id="work" hidden>
+  <nav class="tabs" role="tablist" id="tabs">
+    <button role="tab" data-t="info" aria-selected="true">Info</button>
+    <button role="tab" data-t="settings">Settings</button>
+    <button role="tab" data-t="cal">Calibration</button>
+    <button role="tab" data-t="test">Output test</button>
+    <button role="tab" data-t="modbus">Raw Modbus</button>
+    <button role="tab" data-t="log">Log</button>
+  </nav>
+
+  <div class="pane" data-p="info">
+    <dl class="rows" id="info"></dl>
+    <p class="inline" style="margin-top:12px"><button id="btnReread">Re-read all</button><button id="btnCopyInfo">Copy as text</button></p>
+  </div>
+
+  <div class="pane" data-p="settings" hidden>
+    <p class="note">Each <b>Write</b> sends one value and reads it back. Writes need the technician unlock (sent automatically on connect, refreshed every 10 minutes).</p>
+    <div class="rows" id="settings"></div>
+  </div>
+
+  <div class="pane" data-p="cal" hidden>
+    <div class="steps">
+      <div class="step">
+        <h3>1 · Zero (fresh air) calibration</h3>
+        <p>Sensor in clean air, warm-up finished (green LED steady, ideally 2 h+ powered). Never zero with refrigerant around the detector.</p>
+        <p class="inline"><button id="btnZero" class="pri">Start zero calibration</button><span id="zeroRes" class="muted"></span></p>
+      </div>
+      <div class="step">
+        <h3>2 · Span calibration</h3>
+        <p>Use the calibration gas for this sensor's group (<span id="calGas">—</span>) with the calibration kit at about 0.5 l/min. Wet the kit's filter core first.</p>
+        <p class="inline"><label for="spanConc">Cylinder concentration</label><input id="spanConc" type="number" inputmode="numeric" min="1" placeholder="ppm"><button id="btnSpanSet">Send to detector</button></p>
+        <p>Apply the gas, wait about 1 minute until the reading is stable, then:</p>
+        <p class="inline"><button id="btnSpan" class="pri" disabled>Start span calibration</button><span id="spanRes" class="muted"></span></p>
+      </div>
+    </div>
+  </div>
+
+  <div class="pane" data-p="test" hidden>
+    <p class="note">Test mode really switches the relays and the analog output. A chiller controller or BMS wired to them will see an alarm. Tell the operator first, and leave test mode when you finish.</p>
+    <p class="inline"><button id="btnTest" class="danger">Enter test mode</button><span id="testState" class="muted">Test mode off</span></p>
+    <div class="rows" id="testRows"></div>
+  </div>
+
+  <div class="pane" data-p="modbus" hidden>
+    <div class="step">
+      <p class="inline">
+        <select id="mbFn" aria-label="Function">
+          <option value="4">04 Read input</option><option value="3">03 Read holding</option><option value="1">01 Read coil</option><option value="2">02 Read discrete</option>
+          <option value="6">06 Write register</option><option value="5">05 Write coil</option>
+        </select>
+        <input id="mbReg" type="number" inputmode="numeric" placeholder="Register (e.g. 101)" aria-label="Register">
+        <input id="mbVal" type="number" inputmode="numeric" placeholder="Value (writes)" aria-label="Value">
+        <button id="btnMb" class="pri">Send</button>
+      </p>
+      <p id="mbRes" class="num" style="font-size:18px"></p>
+      <p class="small muted">Register numbers are used exactly as in the manual (no offset). Slave address <input id="mbAddr" type="number" value="1" min="0" max="247" style="width:80px;display:inline-block;min-height:32px"> (the app always uses 1 over Bluetooth).</p>
+    </div>
+  </div>
+
+  <div class="pane" data-p="log" hidden>
+    <p class="inline"><button id="btnCopyLog">Copy log</button><button id="btnClearLog">Clear</button><label class="small"><input type="checkbox" id="logPoll" style="width:auto;min-height:0"> include polling traffic</label></p>
+    <div class="log" id="log"></div>
+  </div>
+</section>
+
+<p class="small muted" style="margin:28px 0">Not affiliated with or endorsed by Carel. Protocol taken from the RILEVA TE Android app. Use at your own risk; the detector's manual remains the reference.</p>
+</main>
+<div id="toast" class="toast" hidden></div>
+
+<script src="proto.js"></script>
+<script>
+{
+const $ = (id) => document.getElementById(id);
+const { REG, FN, STATUS_BITS, Bus, DemoDevice, UUID, hex, formatSerial } = GLD;
+
+const SENSORS = {"10":{"pn":["GDSBI20C00","GDSRI20C00"],"d":"R-744 (CO2) infrared","r":10000,"w":1500,"a":5000,"mn":1000,"mx":9000,"g":4,"sn":"$sn4$sn2$sn1$sn3"},"11":{"pn":["GDSBE19C00","GDSRE19C00"],"d":"R-717 (ammonia) electrochemical 100 ppm","r":100,"w":15,"a":30,"mn":15,"mx":80,"g":5,"sn":"$sn1$sn2$sn3"},"12":{"pn":["GDSBSMXC00","GDSRSMXC00"],"d":"Group 1 semiconductor (R32 blends)","r":1000,"w":150,"a":500,"mn":150,"mx":800,"g":1,"sn":"$sn4$sn2$sn1$sn3"},"13":{"pn":["GDSBSHFC00","GDSRSHFC00"],"d":"Group 2 semiconductor (HFC/HFO)","r":1000,"w":150,"a":500,"mn":150,"mx":800,"g":2,"sn":"$sn4$sn2$sn1$sn3"},"14":{"pn":["GDSBSHCC00","GDSRSHCC00"],"d":"Group 3 semiconductor (HC)","r":4000,"w":400,"a":800,"mn":400,"mx":3000,"g":3,"sn":"$sn4$sn2$sn1$sn3"},"84":{"pn":["GDSBE28C00","GDSRE28C00"],"d":"R-717 (ammonia) electrochemical 1000 ppm","r":1000,"w":150,"a":300,"mn":150,"mx":800,"g":5,"sn":"$sn1$sn2$sn3"},"85":{"pn":["GDSBE29C00","GDSRE29C00"],"d":"R-717 (ammonia) electrochemical 5000 ppm","r":5000,"w":500,"a":1000,"mn":500,"mx":4000,"g":5,"sn":"$sn1$sn2$sn3"}};
+const SPARES = {1:'GDOPZSMX10SP',2:'GDOPZSHF10SP',3:'GDOPZSHC10SP',4:'GDOPZI2010SP',5:'GDOPZE1910SP'};
+const GROUPS = {1:'Group 1 · R32 blends (cal. gas R32)',2:'Group 2 · HFC/HFO (cal. gas R134a)',3:'Group 3 · HC (cal. gas R290)',4:'CO2 (cal. gas CO2)',5:'NH3 (cal. gas NH3)'};
+const CALGAS = {1:'R32',2:'R134a',3:'R290',4:'CO2',5:'NH3'};
+const GASES = [[1,'R22',2],[2,'R134a',2],[3,'R404A',2],[4,'R407C',1],[5,'R410A',1],[7,'R290',3],[9,'R600a',3],[10,'R717 (NH3)',5],[11,'R744 (CO2)',4],[13,'R1270',3],[19,'R407A',1],[22,'R407F',1],[23,'R32',1],[27,'R1234yf',2],[28,'R1234ze',2],[29,'R455A',1],[33,'R448A',1],[34,'R449A',1],[35,'R450A',2],[36,'R452A',1],[38,'R452B',1],[39,'R513A',2],[40,'R454B',1],[43,'R454A',1],[44,'R454C',1],[47,'R466A',1],[48,'R464A',1],[49,'R465A',1],[50,'R468A',1],[51,'R1233zd(E)',2],[52,'R50 (methane)',3],[53,'R1150 (ethylene)',3],[54,'R507A',1]];
+const AO_TYPES = {2:['4-20 mA',4,20,'mA'],5:['1-5 V',1,5,'V'],8:['2-10 V',2,10,'V'],10:['0-10 V',0,10,'V']};
+const PARITY = [['No parity, 2 stop bits',78,2],['No parity, 1 stop bit',78,1],['Even parity, 1 stop bit',69,1],['Odd parity, 1 stop bit',79,1]];
+const FLAGS = [REG.F_PREALARM,REG.F_FAULT,REG.F_RED,REG.F_GREEN,REG.F_YELLOW,REG.F_PREWARN,REG.F_WARN,REG.F_ALARM,REG.F_BT,REG.F_EXPIRED,REG.F_UNLOCKED];
+
+let bus = null, transport = null, device = null, polling = false, pollTimer = null;
+let S = fresh();
+function fresh(){ return { ir:{}, hr:{}, co:{}, fl:{}, flagFn:null, unlocked:null, unlockAt:0, hist:[], test:false, err:null }; }
+
+/* ---------- log ---------- */
+const logEl = $('log'); const logLines = [];
+let quiet = 0; // depth of polling calls
+function log(kind, data){
+  if (quiet && !$('logPoll').checked && (kind==='tx'||kind==='rx')) return;
+  const t = new Date().toTimeString().slice(0,8);
+  const txt = (kind==='tx'||kind==='rx') ? hex(data) : String(data);
+  logLines.push(`${t} ${kind.toUpperCase().padEnd(4)} ${txt}`);
+  if (logLines.length > 1500) logLines.splice(0, 300);
+  const d = document.createElement('div'); d.className = kind; d.textContent = logLines[logLines.length-1];
+  logEl.appendChild(d); while (logEl.childNodes.length > 600) logEl.removeChild(logEl.firstChild);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+let toastT;
+function toast(msg, err){ const el=$('toast'); el.textContent=msg; el.className='toast'+(err?' err':''); el.hidden=false; clearTimeout(toastT); toastT=setTimeout(()=>el.hidden=true, 4200); }
+function setChip(txt, cls){ const c=$('chip'); c.textContent=txt; c.className='chip '+(cls||''); }
+const sleep = (ms) => new Promise(r=>setTimeout(r,ms));
+
+/* ---------- transports ---------- */
+async function connectBle(){
+  if (!navigator.bluetooth){ $('noBt').hidden=false; return; }
+  try{
+    device = await navigator.bluetooth.requestDevice({ filters:[{services:[UUID.service]}], optionalServices:[UUID.service] });
+  }catch(e){ if (e.name!=='NotFoundError') toast(e.message, true); return; }
+  device.addEventListener('gattserverdisconnected', onDisconnected);
+  await openGatt();
+}
+async function openGatt(){
+  setChip('Connecting…','busy');
+  try{
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(UUID.service);
+    const wr = await svc.getCharacteristic(UUID.write);
+    const rd = await svc.getCharacteristic(UUID.notify);
+    const t = { closed:false, onData:null };
+    rd.addEventListener('characteristicvaluechanged', (ev)=>{ const v=ev.target.value; t.onData && t.onData(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)); });
+    await rd.startNotifications();
+    let chain = Promise.resolve();
+    const withResp = wr.properties.write;
+    t.send = (frame) => (chain = chain.then(async ()=>{
+      for (let i=0;i<frame.length;i+=20){ const part=frame.slice(i,i+20);
+        if (withResp) await wr.writeValueWithResponse(part); else await wr.writeValueWithoutResponse(part); }
+    }));
+    t.close = () => { t.closed=true; try{ device.gatt.disconnect(); }catch(e){} };
+    await startSession(t, device.name || 'GLD');
+  }catch(e){ log('err', e.message); setChip('Connection failed'); toast('Connection failed: '+e.message, true); }
+}
+function onDisconnected(){
+  stopPoll(); if (transport) transport.closed = true;
+  setChip('Disconnected'); log('warn','Bluetooth link lost');
+  $('btnConnect').hidden=false; $('btnConnect').textContent = device ? 'Reconnect' : 'Connect detector';
+  setState('Disconnected','idle');
+}
+async function connectDemo(){
+  device = null;
+  const d = new DemoDevice($('demoScn').value);
+  $('demoBar').hidden = false;
+  await startSession(d, 'Demo detector (simulated)');
+}
+
+/* ---------- session ---------- */
+async function startSession(t, name){
+  stopPoll(); if (transport && transport !== t && transport.close) transport.close();
+  transport = t; S = fresh();
+  bus = new Bus(t, { addr: +$('mbAddr').value || 1, log });
+  $('devName').textContent = name;
+  $('intro').hidden = true; $('dash').hidden = false; $('work').hidden = false;
+  $('btnConnect').hidden = true; $('btnDisconnect').hidden = false;
+  setChip('Unlocking…','busy'); log('info', 'Connected to '+name);
+  await sleep(t instanceof DemoDevice ? 200 : 1500); // the app waits 2 s before its first frame
+  await unlock();
+  setChip(S.unlocked ? 'Connected · technician' : 'Connected · read only', 'on');
+  await readAll();
+  startPoll();
+}
+async function unlock(){
+  try{ await bus.unlock(); S.unlocked = true; S.unlockAt = Date.now(); log('info','Technician password accepted'); }
+  catch(e){ S.unlocked = false; log('err','Unlock failed: '+e.message); }
+}
+async function ensureUnlocked(){ if (!S.unlocked || Date.now()-S.unlockAt > 10*60e3) await unlock(); }
+
+async function rd(kind, reg){
+  try{
+    const r = kind==='ir' ? await bus.readInput(reg) : kind==='hr' ? await bus.readHolding(reg) : await bus.readCoil(reg);
+    S[kind][reg] = (kind==='ir' && reg===REG.CONC) ? r.signed : r.value; return S[kind][reg];
+  }catch(e){ S[kind][reg] = null; log('warn', `${kind} ${reg}: ${e.message}`); return null; }
+}
+async function readFlags(){
+  for (const reg of FLAGS){
+    if (S.flagFn === 'none') return;
+    try{
+      const r = S.flagFn===2 ? await bus.readDiscrete(reg) : await bus.readInput(reg);
+      S.fl[reg] = r.value ? 1 : 0; if (!S.flagFn) S.flagFn = 4;
+    }catch(e){
+      if (!S.flagFn && e.code){ S.flagFn = 2; try{ S.fl[reg] = (await bus.readDiscrete(reg)).value; }catch(e2){ S.flagFn='none'; log('warn','Status flags 300-312 not readable'); } }
+      else S.fl[reg] = null;
+    }
+  }
+}
+async function readAll(){
+  setChip('Reading…','busy');
+  for (const r of [REG.CONC,REG.STATUS,REG.RANGE,REG.DAYS_ONLINE,REG.FW,REG.HW,REG.SENSOR_TYPE,REG.UNITS,REG.AO_PCT,REG.GAS_GROUP,REG.DAYS_SINCE_SERVICE,REG.MAX_DAYS_ONLINE,REG.MAX_DAYS_TO_SERVICE,REG.TEMPERATURE,...REG.SN,...REG.SENSOR_SN]) await rd('ir', r);
+  for (const r of [REG.ALARM,REG.WARNING,REG.DELAY,REG.AO_TYPE,REG.GAS_TYPE,REG.MB_ADDR,REG.MB_BAUD,REG.MB_PARITY,REG.MB_STOP]) await rd('hr', r);
+  for (const r of [REG.C_SERVICE_DUE,REG.C_FAILSAFE,REG.C_RELAY_WF,REG.C_ACK_WARN_MODE,REG.C_ACK_ALARM_MODE,REG.TEST_MODE]) await rd('co', r);
+  await readFlags();
+  S.test = !!S.co[REG.TEST_MODE];
+  setChip(S.unlocked ? 'Connected · technician' : 'Connected · read only', 'on');
+  renderAll(); buildSettings(); buildTest();
+}
+function startPoll(){ polling = true; loop(); }
+function stopPoll(){ polling = false; clearTimeout(pollTimer); }
+async function loop(){
+  if (!polling || !transport || transport.closed) return;
+  quiet++;
+  try{
+    await rd('ir', REG.CONC); await rd('ir', REG.STATUS); await rd('ir', REG.AO_PCT);
+    await readFlags();
+    if (Date.now()-S.unlockAt > 10*60e3) await unlock();
+    S.hist.push(S.ir[REG.CONC]); if (S.hist.length>180) S.hist.shift();
+    renderLive(); renderDiag();
+  }finally{ quiet--; }
+  pollTimer = setTimeout(loop, 800);
+}
+
+/* ---------- derived ---------- */
+const sensor = () => SENSORS[S.ir[REG.SENSOR_TYPE]] || null;
+const range = () => S.ir[REG.RANGE] || sensor()?.r || 1000;
+const unitTxt = () => ({0:'ppm',1:'% LEL',2:'% vol'}[S.ir[REG.UNITS]] || 'ppm');
+function isFault(){
+  const f=S.fl;
+  return f[REG.F_FAULT]===1 || (S.ir[REG.STATUS]!=null && (S.ir[REG.STATUS]&3)!==0) || (f[REG.F_RED]===1 && f[REG.F_YELLOW]===1 && f[REG.F_GREEN]===0);
+}
+function stateOf(){
+  const c=S.ir[REG.CONC];
+  if (c==null) return ['No reading','idle'];
+  if (S.test) return ['Test mode','warn'];
+  if (isFault()) return ['Fault','bad'];
+  if (S.fl[REG.F_ALARM]===1 || (S.hr[REG.ALARM] && c>=S.hr[REG.ALARM])) return ['Alarm','bad'];
+  if (S.fl[REG.F_WARN]===1 || (S.hr[REG.WARNING] && c>=S.hr[REG.WARNING])) return ['Warning','warn'];
+  return ['Normal','ok'];
+}
+function setState(t,c){ const el=$('state'); el.textContent=t; el.className='state '+(c==='ok'?'':c); }
+
+/* ---------- render ---------- */
+function renderAll(){ renderLive(); renderDiag(); renderInfo(); }
+function renderLive(){
+  const c=S.ir[REG.CONC], R=range(), w=S.hr[REG.WARNING], a=S.hr[REG.ALARM];
+  $('conc').textContent = c==null ? '—' : c; $('unit').textContent = unitTxt();
+  const [st,cls]=stateOf(); setState(st,cls);
+  for (const [id,reg] of [['lampR',REG.F_RED],['lampY',REG.F_YELLOW],['lampG',REG.F_GREEN]]) $(id).classList.toggle('on', S.fl[reg]===1);
+  const pct=(v)=>Math.max(0,Math.min(100,(v/R)*100));
+  $('fill').style.width = c==null?'0':pct(c)+'%';
+  const sc=$('scale'); if (w) { sc.style.setProperty('--w',pct(w)+'%'); $('mkW').style.left=pct(w)+'%'; }
+  if (a) { sc.style.setProperty('--a',pct(a)+'%'); $('mkA').style.left=pct(a)+'%'; }
+  $('lblW').textContent = w!=null?`warning ${w}`:'warning —'; $('lblA').textContent = a!=null?`alarm ${a}`:'alarm —'; $('lblR').textContent = R;
+  const ao=S.ir[REG.AO_PCT], t=AO_TYPES[S.hr[REG.AO_TYPE]];
+  $('ao').textContent = ao==null?'—': t ? `${ao}% · ${(t[1]+(t[2]-t[1])*ao/100).toFixed(2)} ${t[3]}` : ao+'%';
+  const s=S.ir[REG.STATUS]; $('st102').textContent = s==null?'—':`${s} (0b${s.toString(2).padStart(6,'0')})`;
+  $('daysOn').textContent = S.ir[REG.DAYS_ONLINE]==null?'—':S.ir[REG.DAYS_ONLINE] + (S.ir[REG.MAX_DAYS_ONLINE]?` / ${S.ir[REG.MAX_DAYS_ONLINE]}`:'');
+  $('daysSvc').textContent = S.ir[REG.DAYS_SINCE_SERVICE]==null?'—':S.ir[REG.DAYS_SINCE_SERVICE] + (S.ir[REG.MAX_DAYS_TO_SERVICE]?` / ${S.ir[REG.MAX_DAYS_TO_SERVICE]}`:'');
+  drawSpark();
+}
+function drawSpark(){
+  const cv=$('spark'), W=cv.clientWidth, H=cv.clientHeight; if(!W) return;
+  const dpr=devicePixelRatio||1; cv.width=W*dpr; cv.height=H*dpr; const g=cv.getContext('2d'); g.scale(dpr,dpr);
+  const h=S.hist.filter(v=>v!=null); g.clearRect(0,0,W,H);
+  const css=getComputedStyle(document.body); const ink=css.color;
+  const lo=Math.min(0,...h), hi=Math.max(10,...h, (S.hr[REG.WARNING]||0)*0.3);
+  const y=(v)=>H-6-((v-lo)/(hi-lo||1))*(H-18);
+  g.font='12px system-ui'; g.fillStyle=ink; g.globalAlpha=.6; g.fillText(`last ${Math.round(h.length*1.6)} s · max ${h.length?Math.max(...h):'—'}`,4,12); g.globalAlpha=1;
+  if (h.length<2) return;
+  g.strokeStyle=ink; g.lineWidth=2; g.beginPath();
+  h.forEach((v,i)=>{ const x=W-(h.length-1-i)*(W/179); i?g.lineTo(x,y(v)):g.moveTo(x,y(v)); }); g.stroke();
+}
+new ResizeObserver(()=>drawSpark()).observe($('spark'));
+
+function renderDiag(){
+  const out=[]; const add=(cls,b,s)=>out.push({cls,b,s});
+  const s=S.ir[REG.STATUS], f=S.fl, sen=sensor(), grp=S.ir[REG.GAS_GROUP]??sen?.g;
+  if (S.unlocked===false) add('warn','Technician unlock refused','Reading works, but settings, calibration and tests will be rejected.');
+  if (s!=null) for (const [bit,txt] of STATUS_BITS) if (s & (1<<bit)){
+    if (bit===0) add('bad',txt,'The board cannot talk to the sensor module. Power off, reseat the sensor connector (J7) and screw the module fully home. If it persists after that, replace the sensor module'+(SPARES[grp]?` (${SPARES[grp]})`:'')+'.');
+    else if (bit===1) add('bad',txt,'The sensing element itself is not responding. A new board will not fix this: replace the sensor module'+(SPARES[grp]?` (${SPARES[grp]})`:'')+' — within warranty if the unit is under 2 years old.');
+    else if (bit===4) add('warn',txt,'Reading is beyond full scale. Check for a real leak first.');
+    else add('warn',txt,'Zero has drifted below zero: run a fresh-air (zero) calibration in clean air.');
+  }
+  if (f[REG.F_FAULT]===1) add('bad','Fault flag set (register 302)', (s!=null&&(s&3)) ? 'Consistent with the sensor status above.' : 'Status register 102 shows no sensor error, so also check supply voltage (24 V ±20% at J3) and condensation inside the housing.');
+  else if (f[REG.F_RED]===1 && f[REG.F_YELLOW]===1 && f[REG.F_GREEN]===0) add('bad','LED pattern = fault','Red and yellow steady with green off is the manual\'s fault indication.');
+  if (f[REG.F_EXPIRED]===1) add('bad','Sensor expired (register 311)','The sensor has reached its working life. Fit a new pre-calibrated module'+(SPARES[grp]?` (${SPARES[grp]})`:'')+'.');
+  if (S.co[REG.C_SERVICE_DUE]===1) add('warn','Service / calibration due (coil 401)','Do a zero then span calibration (Calibration tab).');
+  const c=S.ir[REG.CONC];
+  if (c!=null && !isFault()){
+    if (S.hr[REG.ALARM] && c>=S.hr[REG.ALARM]) add('bad',`Reading ${c} ${unitTxt()} is above the alarm threshold`,'Confirm with an independent leak detector before anything else.');
+    else if (S.hr[REG.WARNING] && c>=S.hr[REG.WARNING]) add('warn',`Reading ${c} ${unitTxt()} is above the warning threshold`,'Confirm with an independent leak detector.');
+    else if (c>0 && c < (S.hr[REG.WARNING]||150)*0.3) add('info',`Small background reading (${c} ${unitTxt()})`,'Typical of semiconductor zero drift, humidity or solvent vapour. If there is no leak, a zero calibration in clean air should clear it.');
+  }
+  if (f[REG.F_BT]===1) add('info','Bluetooth mode is on','The detector suppresses its alarms while in Bluetooth mode. Turn it off with the magnet when you finish.');
+  if (S.test) add('warn','Test mode is active','Relays and the analog output follow the Output test tab, not the gas reading.');
+  if (!out.some(o=>o.cls!=='info') && c!=null) add('ok','No fault reported','Status register, fault flag and LEDs all read normal.');
+  $('diag').innerHTML = out.map(o=>`<li class="${o.cls}"><b></b><span></span></li>`).join('');
+  [...$('diag').children].forEach((li,i)=>{ li.querySelector('b').textContent=out[i].b; li.querySelector('span').textContent=out[i].s; });
+}
+
+function infoRows(){
+  const sen=sensor(), grp=S.ir[REG.GAS_GROUP]??sen?.g, gas=GASES.find(g=>g[0]===S.hr[REG.GAS_TYPE]);
+  const v=(x)=>x==null?'—':String(x);
+  const fw=(x)=>x==null?'—':`0x${x.toString(16).padStart(4,'0')} (${x>>8}.${x&255})`;
+  const snD=formatSerial(REG.SN.map(r=>S.ir[r]), sen?.sn, false), snS=formatSerial(REG.SENSOR_SN.map(r=>S.ir[r]), sen?.sn, true);
+  const yes=(x)=>x==null?'—':x?'Yes':'No';
+  return [
+    ['Sensor type (114)', sen ? `${S.ir[REG.SENSOR_TYPE]} · ${sen.d}` : v(S.ir[REG.SENSOR_TYPE])],
+    ['Detector part numbers', sen ? sen.pn.join(' / ') : '—'],
+    ['Spare sensor module', SPARES[grp] || '—'],
+    ['Gas group (117)', grp ? GROUPS[grp]||grp : '—'],
+    ['Selected gas (206)', gas ? `${gas[1]} (${gas[0]})` : v(S.hr[REG.GAS_TYPE])],
+    ['Full scale (103)', `${v(S.ir[REG.RANGE])} ${unitTxt()}`],
+    ['Warning / alarm', `${v(S.hr[REG.WARNING])} / ${v(S.hr[REG.ALARM])} ${unitTxt()}`],
+    ['Alarm delay (201)', `${v(S.hr[REG.DELAY])} min`],
+    ['Analog output (204)', AO_TYPES[S.hr[REG.AO_TYPE]]?.[0] || v(S.hr[REG.AO_TYPE])],
+    ['Warning relay used as fault (404)', yes(S.co[REG.C_RELAY_WF])],
+    ['Relay failsafe (403)', yes(S.co[REG.C_FAILSAFE])],
+    ['Warning / alarm reset', `${S.co[REG.C_ACK_WARN_MODE]==null?'—':S.co[REG.C_ACK_WARN_MODE]?'auto':'manual'} / ${S.co[REG.C_ACK_ALARM_MODE]==null?'—':S.co[REG.C_ACK_ALARM_MODE]?'auto':'manual'}`],
+    ['Sensor days online (105) / life (119)', `${v(S.ir[REG.DAYS_ONLINE])} / ${v(S.ir[REG.MAX_DAYS_ONLINE])}`],
+    ['Days since service (118) / interval (120)', `${v(S.ir[REG.DAYS_SINCE_SERVICE])} / ${v(S.ir[REG.MAX_DAYS_TO_SERVICE])}`],
+    ['Service due (401)', yes(S.co[REG.C_SERVICE_DUE])],
+    ['Detector serial (109-112)', snD ? `${snD}  [${REG.SN.map(r=>S.ir[r]).join(', ')}]` : '—'],
+    ['Sensor serial (506-509)', snS ? `${snS}  [${REG.SENSOR_SN.map(r=>S.ir[r]).join(', ')}]` : '—'],
+    ['Firmware (107) / hardware (113)', `${fw(S.ir[REG.FW])} / ${fw(S.ir[REG.HW])}`],
+    ['Register 503 (temperature?)', v(S.ir[REG.TEMPERATURE])],
+    ['Modbus RS485', `address ${v(S.hr[REG.MB_ADDR])}, ${v(S.hr[REG.MB_BAUD])} baud, parity ${S.hr[REG.MB_PARITY]!=null?String.fromCharCode(S.hr[REG.MB_PARITY]):'—'}, ${v(S.hr[REG.MB_STOP])} stop`],
+    ['Status flags read with', S.flagFn==='none'?'not available':S.flagFn?`function 0${S.flagFn}`:'—'],
+  ];
+}
+function renderInfo(){
+  const rows=infoRows(); const el=$('info'); el.innerHTML = rows.map(()=>'<div class="row"><dt></dt><dd class="num"></dd></div>').join('');
+  [...el.children].forEach((r,i)=>{ r.children[0].textContent=rows[i][0]; r.children[1].textContent=rows[i][1]; });
+  $('calGas').textContent = CALGAS[S.ir[REG.GAS_GROUP]??sensor()?.g] || 'see manual';
+}
+
+/* ---------- settings ---------- */
+function buildSettings(){
+  const sen=sensor(), grp=S.ir[REG.GAS_GROUP]??sen?.g, mn=sen?.mn??0, mx=sen?.mx??(range()||10000);
+  const items=[
+    {k:'hr',reg:REG.WARNING,l:'Warning threshold',h:`${mn}-${mx} ${unitTxt()}, below alarm`,type:'num',min:mn,max:mx},
+    {k:'hr',reg:REG.ALARM,l:'Alarm threshold',h:`${mn}-${mx} ${unitTxt()}, above warning`,type:'num',min:mn,max:mx},
+    {k:'hr',reg:REG.DELAY,l:'Alarm delay',h:'minutes, 0-20',type:'num',min:0,max:20},
+    {k:'hr',reg:REG.GAS_TYPE,l:'Gas to detect',h:GROUPS[grp]||'',type:'sel',opts:GASES.filter(g=>!grp||g[2]===grp).map(g=>[g[0],g[1]])},
+    {k:'hr',reg:REG.AO_TYPE,l:'Analog output',h:'',type:'sel',opts:Object.entries(AO_TYPES).map(([k,v])=>[+k,v[0]])},
+    {k:'co',reg:REG.C_ACK_WARN_MODE,l:'Warning reset',h:'',type:'sel',opts:[[0,'Manual'],[1,'Automatic']]},
+    {k:'co',reg:REG.C_ACK_ALARM_MODE,l:'Alarm reset',h:'',type:'sel',opts:[[0,'Manual'],[1,'Automatic']]},
+    {k:'co',reg:REG.C_RELAY_WF,l:'Warning relay also signals fault',h:'coil 404',type:'sel',opts:[[0,'No'],[1,'Yes']]},
+    {k:'co',reg:REG.C_FAILSAFE,l:'Relay failsafe',h:'coil 403',type:'sel',opts:[[0,'No'],[1,'Yes']]},
+    {k:'hr',reg:REG.MB_ADDR,l:'Modbus address',h:'0-247 (RS485 side)',type:'num',min:0,max:247},
+    {k:'hr',reg:REG.MB_BAUD,l:'Modbus baud rate',h:'',type:'sel',opts:[[9600,'9600'],[19200,'19200']]},
+    {k:'mbp',reg:REG.MB_PARITY,l:'Modbus parity / stop bits',h:'',type:'sel',opts:PARITY.map((p,i)=>[i,p[0]])},
+  ];
+  const el=$('settings'); el.innerHTML='';
+  for (const it of items){
+    const row=document.createElement('div'); row.className='set';
+    const id='set'+it.reg; const lab=document.createElement('label'); lab.htmlFor=id; lab.textContent=it.l;
+    if (it.h){ const sm=document.createElement('small'); sm.textContent=it.h; lab.appendChild(sm); }
+    let inp;
+    if (it.type==='num'){ inp=document.createElement('input'); inp.type='number'; inp.inputMode='numeric'; inp.min=it.min; inp.max=it.max; }
+    else { inp=document.createElement('select'); for (const [v,t] of it.opts){ const o=document.createElement('option'); o.value=v; o.textContent=t; inp.appendChild(o); } }
+    inp.id=id;
+    const cur = it.k==='mbp' ? PARITY.findIndex(p=>p[1]===S.hr[REG.MB_PARITY]&&p[2]===S.hr[REG.MB_STOP]) : S[it.k][it.reg];
+    if (cur!=null && cur!==-1){ if (it.type==='sel' && ![...inp.options].some(o=>+o.value===cur)){ const o=document.createElement('option'); o.value=cur; o.textContent=`${cur} (current)`; inp.appendChild(o); } inp.value=cur; }
+    const b=document.createElement('button'); b.textContent='Write';
+    b.addEventListener('click', ()=>writeSetting(it, inp, b));
+    row.append(lab, inp, b); el.appendChild(row);
+  }
+}
+async function writeSetting(it, inp, b){
+  const val = +inp.value;
+  if (inp.value==='' || Number.isNaN(val)) return toast('Enter a value first', true);
+  if (it.type==='num' && (val<it.min || val>it.max)) return toast(`Value must be ${it.min}-${it.max}`, true);
+  if (it.reg===REG.WARNING && S.hr[REG.ALARM]!=null && val>=S.hr[REG.ALARM]) return toast('Warning must be below the alarm threshold', true);
+  if (it.reg===REG.ALARM && S.hr[REG.WARNING]!=null && val<=S.hr[REG.WARNING]) return toast('Alarm must be above the warning threshold', true);
+  b.disabled=true;
+  try{
+    await ensureUnlocked();
+    if (it.k==='mbp'){ const p=PARITY[val]; await bus.writeReg(REG.MB_PARITY,p[1]); await bus.writeReg(REG.MB_STOP,p[2]); await rd('hr',REG.MB_PARITY); await rd('hr',REG.MB_STOP); }
+    else if (it.k==='co'){ await bus.writeCoil(it.reg, !!val); await rd('co', it.reg); }
+    else { await bus.writeReg(it.reg, val); await rd('hr', it.reg); }
+    const back = it.k==='mbp' ? (PARITY[val][1]===S.hr[REG.MB_PARITY] && PARITY[val][2]===S.hr[REG.MB_STOP]) : S[it.k][it.reg]===val;
+    toast(back ? `${it.l} set` : `${it.l}: detector reads back ${S[it.k][it.reg]}`, !back);
+    log('info', `${it.l} -> ${val} (${back?'confirmed':'not confirmed'})`);
+    renderInfo(); renderLive();
+  }catch(e){ toast(`${it.l}: ${e.message}`, true); log('err', e.message); }
+  b.disabled=false;
+}
+
+/* ---------- calibration ---------- */
+async function waitCoilClear(reg, ms){
+  const end=Date.now()+ms;
+  while (Date.now()<end){ await sleep(1500); const v=await rd('co',reg); if (v===0) return true; }
+  return false;
+}
+$('btnZero').addEventListener('click', async ()=>{
+  const b=$('btnZero'), out=$('zeroRes');
+  if (isFault()){ out.textContent='Detector is in fault: calibration will not fix a sensor fault.'; }
+  b.disabled=true; out.textContent='Sending…';
+  try{
+    await ensureUnlocked(); await bus.writeCoil(REG.C_ZERO, true); out.textContent='Calibrating… (keep clean air on the sensor)';
+    const ok=await waitCoilClear(REG.C_ZERO, 90e3);
+    out.textContent = ok ? 'Zero calibration done (coil 407 back to 0).' : 'No confirmation after 90 s: coil 407 still set. Check the Log.';
+    log('info', out.textContent); await rd('ir',REG.DAYS_SINCE_SERVICE); await rd('co',REG.C_SERVICE_DUE); renderAll();
+  }catch(e){ out.textContent='Failed: '+e.message; log('err',e.message); }
+  b.disabled=false;
+});
+$('btnSpanSet').addEventListener('click', async ()=>{
+  const v=+$('spanConc').value; if (!v || v<1 || v>65535) return toast('Enter the cylinder concentration', true);
+  try{ await ensureUnlocked(); await bus.writeReg(REG.SPAN_CONC, v); const back=await rd('hr',REG.SPAN_CONC);
+    $('spanRes').textContent = `Span gas set to ${back}. Apply gas, then start.`; $('btnSpan').disabled=false;
+  }catch(e){ toast(e.message,true); }
+});
+$('btnSpan').addEventListener('click', async ()=>{
+  const b=$('btnSpan'), out=$('spanRes'); b.disabled=true; out.textContent='Calibrating…';
+  try{
+    await ensureUnlocked(); await bus.writeCoil(REG.C_SPAN, true);
+    const ok=await waitCoilClear(REG.C_SPAN, 90e3);
+    if (ok && (S.ir[REG.GAS_GROUP]===4)) await bus.writeCoil(REG.C_SERVICE_DUE, false); // the app clears 401 for CO2
+    out.textContent = ok ? 'Span calibration done (coil 408 back to 0). Remove the gas.' : 'No confirmation after 90 s: coil 408 still set. Check the Log.';
+    log('info', out.textContent); await rd('ir',REG.DAYS_SINCE_SERVICE); await rd('co',REG.C_SERVICE_DUE); renderAll();
+  }catch(e){ out.textContent='Failed: '+e.message; log('err',e.message); }
+  b.disabled=false;
+});
+
+/* ---------- output test ---------- */
+const TESTS=[[REG.T_RELAY_WARN,'Warning / fault relay'],[REG.T_RELAY_ALARM,'Alarm relay'],[REG.T_LED_GREEN,'Green LED'],[REG.T_LED_YELLOW,'Yellow LED'],[REG.T_LED_RED,'Red LED']];
+function buildTest(){
+  $('btnTest').textContent = S.test?'Leave test mode':'Enter test mode';
+  $('testState').textContent = S.test?'Test mode ON':'Test mode off';
+  const el=$('testRows'); el.innerHTML='';
+  for (const [reg,name] of TESTS){
+    const r=document.createElement('div'); r.className='toggle';
+    const l=document.createElement('span'); l.textContent=name;
+    const box=document.createElement('span'); box.className='inline';
+    for (const on of [1,0]){ const b=document.createElement('button'); b.textContent=on?'On':'Off'; b.disabled=!S.test;
+      b.addEventListener('click', async ()=>{ try{ await ensureUnlocked(); await bus.writeCoil(reg,!!on); toast(`${name} ${on?'on':'off'}`);}catch(e){toast(e.message,true);} }); box.appendChild(b); }
+    r.append(l,box); el.appendChild(r);
+  }
+  const r=document.createElement('div'); r.className='toggle';
+  const l=document.createElement('label'); l.htmlFor='aoTest'; l.textContent='Analog output %';
+  const box=document.createElement('span'); box.className='inline';
+  const inp=document.createElement('input'); inp.id='aoTest'; inp.type='number'; inp.min=0; inp.max=100; inp.value=50; inp.style.width='90px'; inp.disabled=!S.test;
+  const b=document.createElement('button'); b.textContent='Set'; b.disabled=!S.test;
+  b.addEventListener('click', async ()=>{ const v=+inp.value; if(v<0||v>100) return toast('0-100',true);
+    try{ await ensureUnlocked(); await bus.writeReg(REG.AO_TEST,v); toast(`Analog output test value ${v}`);}catch(e){toast(e.message,true);} });
+  box.append(inp,b); r.append(l,box); el.appendChild(r);
+}
+$('btnTest').addEventListener('click', async ()=>{
+  const on=!S.test;
+  try{ await ensureUnlocked(); await bus.writeCoil(REG.TEST_MODE,on); const v=await rd('co',REG.TEST_MODE); S.test=!!v;
+    if (!on && S.test) toast('Detector still reports test mode', true);
+    log('info', 'Test mode '+(S.test?'ON':'OFF')); buildTest(); renderAll();
+  }catch(e){ toast(e.message,true); }
+});
+
+/* ---------- raw modbus ---------- */
+$('btnMb').addEventListener('click', async ()=>{
+  const fn=+$('mbFn').value, reg=+$('mbReg').value, val=+$('mbVal').value||0, out=$('mbRes');
+  if ($('mbReg').value==='' || reg<0 || reg>65535) return toast('Enter a register number', true);
+  bus.addr = +$('mbAddr').value||0;
+  try{
+    if (fn>=5) await ensureUnlocked();
+    const r=await bus.request(fn, reg, fn===5 ? (val?1:0) : fn>=5 ? val : 1);
+    out.textContent = fn>=5 ? `Written: reg ${reg} = ${r.value}` : `reg ${reg} = ${r.value}` + (fn>=3?` (signed ${r.signed}, hex 0x${r.value.toString(16)})`:'');
+  }catch(e){ out.textContent='Error: '+e.message; }
+});
+
+/* ---------- misc wiring ---------- */
+$('tabs').addEventListener('click', (e)=>{
+  const b=e.target.closest('button[data-t]'); if(!b) return;
+  for (const x of $('tabs').children) x.setAttribute('aria-selected', x===b);
+  document.querySelectorAll('.pane').forEach(p=>p.hidden = p.dataset.p!==b.dataset.t);
+});
+$('btnConnect').addEventListener('click', ()=> device && !device.gatt.connected ? openGatt() : connectBle());
+$('btnDemo').addEventListener('click', connectDemo);
+$('demoScn').addEventListener('change', ()=>{ if (transport instanceof DemoDevice){ transport.setScenario($('demoScn').value); readAll(); } });
+$('btnDisconnect').addEventListener('click', async ()=>{
+  stopPoll();
+  if (S.test && bus){ try{ await bus.writeCoil(REG.TEST_MODE,false); }catch(e){} }
+  if (transport){ transport.closed=true; transport.close && transport.close(); }
+  transport=null; device=null; $('demoBar').hidden=true;
+  $('btnConnect').hidden=false; $('btnConnect').textContent='Connect detector'; $('btnDisconnect').hidden=true;
+  setChip('Not connected'); setState('Disconnected','idle');
+});
+$('btnReread').addEventListener('click', ()=>{ if (bus) readAll(); });
+async function copy(text){ try{ await navigator.clipboard.writeText(text); toast('Copied'); }catch(e){ toast('Copy not allowed here', true); } }
+$('btnCopyInfo').addEventListener('click', ()=> copy([`GLD Small — ${new Date().toLocaleString()}`, `Reading: ${S.ir[REG.CONC]} ${unitTxt()} · ${stateOf()[0]}`, ...infoRows().map(r=>`${r[0]}: ${r[1]}`), '', 'Diagnosis:', ...[...$('diag').children].map(li=>'- '+li.innerText.replace(/\n/g,' — '))].join('\n')));
+$('btnCopyLog').addEventListener('click', ()=> copy(logLines.join('\n')));
+$('btnClearLog').addEventListener('click', ()=>{ logLines.length=0; logEl.textContent=''; });
+window.addEventListener('beforeunload', ()=>{ if (S.test && bus) bus.writeCoil(REG.TEST_MODE,false); });
+
+if (!navigator.bluetooth) $('noBt').hidden=false;
+if ('serviceWorker' in navigator && (location.protocol==='https:' || location.hostname==='localhost' || location.hostname==='127.0.0.1')){
+  navigator.serviceWorker.register('sw.js').catch(()=>{});
+}
+}
+</script>
+</body>
+</html>
