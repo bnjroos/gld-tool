@@ -298,25 +298,56 @@ async function connectBle(){
   device.addEventListener('gattserverdisconnected', onDisconnected);
   await openGatt();
 }
+const short=(u)=>u.startsWith('0000')&&u.endsWith('-0000-1000-8000-00805f9b34fb')?'0x'+u.slice(4,8):u;
+const propsOf=(c)=>['read','write','writeWithoutResponse','notify','indicate'].filter(k=>c.properties[k]).join(', ');
 async function openGatt(){
   setChip('Connecting…','busy');
   try{
     const server = await device.gatt.connect();
     const svc = await server.getPrimaryService(UUID.service);
-    const wr = await svc.getCharacteristic(UUID.write);
-    const rd = await svc.getCharacteristic(UUID.notify);
-    const t = { closed:false, onData:null };
-    rd.addEventListener('characteristicvaluechanged', (ev)=>{ const v=ev.target.value; t.onData && t.onData(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)); });
-    await rd.startNotifications();
+    const chars = await svc.getCharacteristics();
+    for (const c of chars) log('info', `characteristic ${short(c.uuid)}: ${propsOf(c)}`);
+    const t = { closed:false, onData:null, ble:true };
+    // listen on every characteristic that can notify, not only 0xC306
+    for (const c of chars.filter(c=>c.properties.notify||c.properties.indicate)){
+      c.addEventListener('characteristicvaluechanged', (ev)=>{ const v=ev.target.value; const bytes=new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        if (c.uuid!==UUID.notify) log('info', `data on ${short(c.uuid)}`); t.onData && t.onData(bytes); });
+      try{ await c.startNotifications(); log('info', `notifications on ${short(c.uuid)}`); }catch(e){ log('warn', `notify ${short(c.uuid)}: ${e.message}`); }
+    }
+    const writers = chars.filter(c=>c.properties.write||c.properties.writeWithoutResponse);
+    t.writers = writers;
+    t.wr = writers.find(c=>c.uuid===UUID.write) || writers[0];
+    if (!t.wr) throw new Error('no writable characteristic in service 0xA002');
+    t.mode = t.wr.properties.write ? 'resp' : 'noresp';
     let chain = Promise.resolve();
-    const withResp = wr.properties.write;
     t.send = (frame) => (chain = chain.then(async ()=>{
       for (let i=0;i<frame.length;i+=20){ const part=frame.slice(i,i+20);
-        if (withResp) await wr.writeValueWithResponse(part); else await wr.writeValueWithoutResponse(part); }
+        if (t.mode==='resp') await t.wr.writeValueWithResponse(part); else await t.wr.writeValueWithoutResponse(part); }
     }));
     t.close = () => { t.closed=true; try{ device.gatt.disconnect(); }catch(e){} };
     await startSession(t, device.name || 'GLD');
   }catch(e){ log('err', e.message); setChip('Connection failed'); toast('Connection failed: '+e.message, true); }
+}
+/* Try each plausible write characteristic / write type / slave address until the detector answers.
+   The first frame is the unlock, exactly what RILEVA TE sends first. Any reply, even a Modbus exception, counts. */
+async function probe(t){
+  const combos=[];
+  for (const wr of [t.wr, ...t.writers.filter(w=>w!==t.wr)])
+    for (const mode of [wr.properties.write&&'resp', wr.properties.writeWithoutResponse&&'noresp'].filter(Boolean))
+      for (const addr of [1,0]) combos.push({wr,mode,addr});
+  bus.timeout=2500; bus.retries=0;
+  for (const [i,c] of combos.entries()){
+    if (t.closed) return false;
+    t.wr=c.wr; t.mode=c.mode; bus.addr=c.addr;
+    const desc=`write ${short(c.wr.uuid)} (${c.mode==='resp'?'with response':'without response'}), address ${c.addr}`;
+    setChip(`Probing ${i+1}/${combos.length}…`,'busy');
+    try{ await bus.unlock(); log('info','Detector answers: '+desc); S.unlocked=true; S.unlockAt=Date.now(); return desc; }
+    catch(e){
+      if (e instanceof GLD.ModbusError){ log('info',`Detector answers (${e.message}): ${desc}`); return desc; }
+      log('warn', `No reply: ${desc} — ${e.message}`);
+    }
+  }
+  return false;
 }
 function onDisconnected(){
   stopPoll(); if (transport) transport.closed = true;
@@ -335,13 +366,19 @@ async function connectDemo(){
 async function startSession(t, name){
   stopPoll(); if (transport && transport !== t && transport.close) transport.close();
   transport = t; S = fresh();
-  bus = new Bus(t, { addr: +$('mbAddr').value || 1, log });
+  bus = new Bus(t, { addr: +$('mbAddr').value || 1, log, timeout: 3000, retries: 1 });
   $('devName').textContent = name;
   $('intro').hidden = true; $('dash').hidden = false; $('work').hidden = false;
   $('btnConnect').hidden = true; $('btnDisconnect').hidden = false;
-  setChip('Unlocking…','busy'); log('info', 'Connected to '+name);
-  await sleep(t instanceof DemoDevice ? 200 : 1500); // the app waits 2 s before its first frame
-  await unlock();
+  setChip('Waiting for detector…','busy'); log('info', 'Connected to '+name);
+  await sleep(t.ble ? 2000 : 200); // RILEVA TE waits 2 s before its first frame
+  if (t.ble){
+    const ok = await probe(t);
+    bus.timeout=3000; bus.retries=1;
+    if (!ok){ S.noReply=true; setChip('Connected · no reply','busy'); renderAll(); return; }
+    $('mbAddr').value = bus.addr; S.link = ok;
+    if (!S.unlocked) await unlock();
+  } else await unlock();
   setChip(S.unlocked ? 'Connected · technician' : 'Connected · read only', 'on');
   await readAll();
   startPoll();
@@ -355,8 +392,10 @@ async function ensureUnlocked(){ if (!S.unlocked || Date.now()-S.unlockAt > 10*6
 async function rd(kind, reg){
   try{
     const r = kind==='ir' ? await bus.readInput(reg) : kind==='hr' ? await bus.readHolding(reg) : await bus.readCoil(reg);
-    S[kind][reg] = (kind==='ir' && reg===REG.CONC) ? r.signed : r.value; return S[kind][reg];
-  }catch(e){ S[kind][reg] = null; log('warn', `${kind} ${reg}: ${e.message}`); return null; }
+    S.timeouts=0; S[kind][reg] = (kind==='ir' && reg===REG.CONC) ? r.signed : r.value; return S[kind][reg];
+  }catch(e){ S[kind][reg] = null; log('warn', `${kind} ${reg}: ${e.message}`);
+    if (!e.code){ S.timeouts=(S.timeouts||0)+1; if (S.timeouts>=3 && !S.noReply){ S.noReply=true; stopPoll(); setChip('Connected · no reply','busy'); renderDiag(); } }
+    return null; }
 }
 async function readFlags(){
   for (const reg of FLAGS){
@@ -372,7 +411,9 @@ async function readFlags(){
 }
 async function readAll(){
   setChip('Reading…','busy');
-  for (const r of [REG.CONC,REG.STATUS,REG.RANGE,REG.DAYS_ONLINE,REG.FW,REG.HW,REG.SENSOR_TYPE,REG.UNITS,REG.AO_PCT,REG.GAS_GROUP,REG.DAYS_SINCE_SERVICE,REG.MAX_DAYS_ONLINE,REG.MAX_DAYS_TO_SERVICE,REG.TEMPERATURE,...REG.SN,...REG.SENSOR_SN]) await rd('ir', r);
+  S.noReply=false; S.timeouts=0;
+  for (const r of [REG.CONC,REG.STATUS,REG.RANGE,REG.DAYS_ONLINE,REG.FW,REG.HW,REG.SENSOR_TYPE,REG.UNITS,REG.AO_PCT,REG.GAS_GROUP,REG.DAYS_SINCE_SERVICE,REG.MAX_DAYS_ONLINE,REG.MAX_DAYS_TO_SERVICE,REG.TEMPERATURE,...REG.SN,...REG.SENSOR_SN]) { if (S.noReply) break; await rd('ir', r); }
+  if (S.noReply){ renderAll(); return; }
   for (const r of [REG.ALARM,REG.WARNING,REG.DELAY,REG.AO_TYPE,REG.GAS_TYPE,REG.MB_ADDR,REG.MB_BAUD,REG.MB_PARITY,REG.MB_STOP]) await rd('hr', r);
   for (const r of [REG.C_SERVICE_DUE,REG.C_FAILSAFE,REG.C_RELAY_WF,REG.C_ACK_WARN_MODE,REG.C_ACK_ALARM_MODE,REG.TEST_MODE]) await rd('co', r);
   await readFlags();
@@ -383,7 +424,7 @@ async function readAll(){
 function startPoll(){ polling = true; loop(); }
 function stopPoll(){ polling = false; clearTimeout(pollTimer); }
 async function loop(){
-  if (!polling || !transport || transport.closed) return;
+  if (!polling || !transport || transport.closed || S.noReply) return;
   quiet++;
   try{
     await rd('ir', REG.CONC); await rd('ir', REG.STATUS); await rd('ir', REG.AO_PCT);
@@ -450,7 +491,10 @@ new ResizeObserver(()=>drawSpark()).observe($('spark'));
 function renderDiag(){
   const out=[]; const add=(cls,b,s)=>out.push({cls,b,s});
   const s=S.ir[REG.STATUS], f=S.fl, sen=sensor(), grp=S.ir[REG.GAS_GROUP]??sen?.g;
-  if (S.unlocked===false) add('warn','Technician unlock refused','Reading works, but settings, calibration and tests will be rejected.');
+  if (S.noReply){
+    add('bad','Bluetooth connected, but the detector does not answer','Every request timed out. Check the Log tab: it lists the characteristics found and each combination tried. Try: (1) hold the magnet 5 s to turn Bluetooth mode off, then 5 s again to turn it back on, and reconnect; (2) use Chrome instead of Samsung Internet; (3) power-cycle the detector. Then tap Re-read all, or Disconnect and Connect again.');
+  }
+  if (S.unlocked===false && !S.noReply) add('warn','Technician unlock refused','Reading works, but settings, calibration and tests will be rejected.');
   if (s!=null) for (const [bit,txt] of STATUS_BITS) if (s & (1<<bit)){
     if (bit===0) add('bad',txt,'The board cannot talk to the sensor module. Power off, reseat the sensor connector (J7) and screw the module fully home. If it persists after that, replace the sensor module'+(SPARES[grp]?` (${SPARES[grp]})`:'')+'.');
     else if (bit===1) add('bad',txt,'The sensing element itself is not responding. A new board will not fix this: replace the sensor module'+(SPARES[grp]?` (${SPARES[grp]})`:'')+' — within warranty if the unit is under 2 years old.');
@@ -501,6 +545,7 @@ function infoRows(){
     ['Firmware (107) / hardware (113)', `${fw(S.ir[REG.FW])} / ${fw(S.ir[REG.HW])}`],
     ['Register 503 (temperature?)', v(S.ir[REG.TEMPERATURE])],
     ['Modbus RS485', `address ${v(S.hr[REG.MB_ADDR])}, ${v(S.hr[REG.MB_BAUD])} baud, parity ${S.hr[REG.MB_PARITY]!=null?String.fromCharCode(S.hr[REG.MB_PARITY]):'—'}, ${v(S.hr[REG.MB_STOP])} stop`],
+    ['Bluetooth link', S.link || (S.noReply?'no reply':'—')],
     ['Status flags read with', S.flagFn==='none'?'not available':S.flagFn?`function 0${S.flagFn}`:'—'],
   ];
 }
@@ -659,7 +704,7 @@ $('btnDisconnect').addEventListener('click', async ()=>{
   $('btnConnect').hidden=false; $('btnConnect').textContent='Connect detector'; $('btnDisconnect').hidden=true;
   setChip('Not connected'); setState('Disconnected','idle');
 });
-$('btnReread').addEventListener('click', ()=>{ if (bus) readAll(); });
+$('btnReread').addEventListener('click', async ()=>{ if (!bus) return; if (transport&&transport.ble&&!S.link){ const ok=await probe(transport); bus.timeout=3000; bus.retries=1; if(!ok){ S.noReply=true; setChip('Connected · no reply','busy'); renderAll(); return;} S.link=ok; } await readAll(); if(!S.noReply&&!polling) startPoll(); });
 async function copy(text){ try{ await navigator.clipboard.writeText(text); toast('Copied'); }catch(e){ toast('Copy not allowed here', true); } }
 $('btnCopyInfo').addEventListener('click', ()=> copy([`GLD Small — ${new Date().toLocaleString()}`, `Reading: ${S.ir[REG.CONC]} ${unitTxt()} · ${stateOf()[0]}`, ...infoRows().map(r=>`${r[0]}: ${r[1]}`), '', 'Diagnosis:', ...[...$('diag').children].map(li=>'- '+li.innerText.replace(/\n/g,' — '))].join('\n')));
 $('btnCopyLog').addEventListener('click', ()=> copy(logLines.join('\n')));
